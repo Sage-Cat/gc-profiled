@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import gc_profiled
 
@@ -87,6 +89,16 @@ class ProfileValidationTests(DaemonTestCase):
         profiles, errors = gc_profiled.load_profiles(self.config)
         self.assertIn("cleanup", profiles)
         self.assertIn("bad", errors)
+
+    def test_min_free_accepts_binary_sizes(self):
+        self.assertEqual(gc_profiled.size(1), 1)
+        self.assertEqual(gc_profiled.size("80G"), 80 * 1024 ** 3)
+        for value in (True, 0, "0G", "80", "80GB", -1, 1.5):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    gc_profiled.size(value)
+        self.profile(min_free="1.5M")
+        self.assertEqual(gc_profiled.read_profile(self.config / "cleanup.toml").min_free, 1536 * 1024)
 
     def test_disabled_and_invalid_profiles_are_published_without_running(self):
         self.profile("disabled", enabled=False)
@@ -209,6 +221,65 @@ class LifecycleTests(DaemonTestCase):
                 # A killed child may briefly remain as a zombie while reparented.
                 proc_state = Path(f"/proc/{pid}/stat").read_text().split()[2]
                 self.assertEqual(proc_state, "Z")
+        finally:
+            daemon.close()
+
+    def test_finished_job_keeps_its_result_after_the_deadline(self):
+        self.profile()
+        daemon = self.daemon()
+        try:
+            daemon.tick()
+            job = daemon.jobs["cleanup"]
+            job.process.wait(timeout=5)
+            job.deadline = time.monotonic() - 1
+            daemon.reap()
+            self.assertEqual(daemon.rows["cleanup"]["state"], "ok")
+            self.assertIsNone(daemon.rows["cleanup"]["last_failure_at"])
+        finally:
+            daemon.close()
+
+    def test_full_disk_does_not_stop_scheduling_or_running_jobs(self):
+        self.profile()
+        daemon = self.daemon()
+        full = OSError(errno.ENOSPC, "No space left on device")
+        try:
+            with mock.patch.object(gc_profiled, "atomic_json", side_effect=full), \
+                    mock.patch.object(gc_profiled, "make_logger", side_effect=full):
+                daemon.tick()
+                self.assertIn("cleanup", daemon.jobs)
+                self.wait_done(daemon)
+            self.assertTrue((self.cwd / "marker").exists())
+            self.assertEqual(daemon.rows["cleanup"]["state"], "ok")
+            daemon.tick()
+            self.assertEqual(gc_profiled.read_status(self.state)["profiles"][0]["state"], "ok")
+        finally:
+            daemon.close()
+        log = (self.state / "logs" / "daemon.jsonl").read_text()
+        self.assertEqual(log.count("cannot publish status"), 1)
+        self.assertEqual(log.count("status published again"), 1)
+
+    def test_low_space_brings_the_next_run_forward_with_a_pause(self):
+        self.profile(every="1d", min_free="1T")
+        daemon = self.daemon()
+        usage = mock.Mock(free=1024 ** 4)
+        try:
+            with mock.patch.object(gc_profiled.shutil, "disk_usage", return_value=usage):
+                daemon.tick()
+                self.wait_done(daemon)
+                row = daemon.rows["cleanup"]
+                def finished(ago):
+                    row["last_finished_at"] = gc_profiled.stamp(time.time() - ago)
+                finished(2 * gc_profiled.LOW_SPACE_RETRY)
+                daemon.tick()
+                self.assertFalse(daemon.jobs)
+                usage.free -= 1
+                finished(gc_profiled.LOW_SPACE_RETRY - 60)
+                daemon.tick()
+                self.assertFalse(daemon.jobs)
+                finished(gc_profiled.LOW_SPACE_RETRY + 60)
+                daemon.tick()
+                self.assertIn("cleanup", daemon.jobs)
+                self.wait_done(daemon)
         finally:
             daemon.close()
 
