@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -26,6 +27,7 @@ from datetime import datetime, timezone
 VERSION = "0.1.0"
 TICK = 2
 MAX_PARALLEL = 4
+LOW_SPACE_RETRY = 3600
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\Z")
 
 
@@ -59,6 +61,21 @@ def duration(value):
     return result
 
 
+def size(value):
+    """Accept bytes or one binary unit: 512M, 80G, 1T."""
+    if isinstance(value, bool):
+        raise ValueError("size must be bytes or a number followed by K/M/G/T")
+    if isinstance(value, int):
+        result = value
+    elif isinstance(value, str) and (match := re.fullmatch(r"(\d{1,12}(?:\.\d{1,3})?)\s*([KMGT])", value)):
+        result = int(float(match[1]) * 1024 ** (" KMGT".index(match[2])))
+    else:
+        raise ValueError("size must be bytes or a number followed by K/M/G/T")
+    if result < 1:
+        raise ValueError("size must be positive")
+    return result
+
+
 def private_dir(path):
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     path.chmod(0o700)
@@ -87,6 +104,7 @@ class Profile:
     timeout: float
     enabled: bool
     env: dict[str, str]
+    min_free: int | None = None
 
 
 def read_profile(path):
@@ -96,7 +114,8 @@ def read_profile(path):
         raise ValueError("profile exceeds 64 KiB")
     with path.open("rb") as stream:
         data = tomllib.load(stream)
-    unknown = set(data) - {"command", "cwd", "every", "timeout", "enabled", "env", "description"}
+    unknown = set(data) - {"command", "cwd", "every", "timeout", "enabled", "env", "description",
+                           "min_free"}
     if unknown:
         raise ValueError(f"unknown fields: {', '.join(sorted(unknown))}")
     command = data.get("command")
@@ -118,7 +137,8 @@ def read_profile(path):
             isinstance(v, str) and "\x00" not in v for k, v in env.items()):
         raise ValueError("env must be a table of string values")
     return Profile(path.stem, command, os.path.expanduser(cwd), duration(data.get("every")),
-                   duration(data.get("timeout", "15m")), enabled, env)
+                   duration(data.get("timeout", "15m")), enabled, env,
+                   size(data["min_free"]) if "min_free" in data else None)
 
 
 def load_profiles(directory):
@@ -154,6 +174,15 @@ def close_logger(logger):
     for handler in logger.handlers[:]:
         handler.close()
         logger.removeHandler(handler)
+
+
+def low_space(profile):
+    if profile.min_free is None:
+        return False
+    try:
+        return shutil.disk_usage(profile.cwd).free < profile.min_free
+    except OSError:
+        return False
 
 
 def new_row(name):
@@ -209,6 +238,7 @@ class Daemon:
         self.logger = make_logger(state_dir / "logs" / "daemon.jsonl", console=True)
         self.rows, self.jobs, self.requested = {}, {}, set()
         self.stopping = False
+        self.publish_failed = False
         try:
             old = json.loads((state_dir / "status.json").read_text())
             if old.get("schema_version") != 1 or not isinstance(old.get("profiles"), list):
@@ -242,11 +272,22 @@ class Daemon:
             row["last_finished_at"] = stamp()
 
     def publish(self, state="running"):
-        atomic_json(self.state_dir / "status.json", {
-            "schema_version": 1, "updated_at": stamp(),
-            "daemon": {"state": state, "pid": os.getpid()},
-            "profiles": [self.rows[name] for name in sorted(self.rows)],
-        })
+        # A full disk is when cleanup matters most, so a failed write must not
+        # stop the scheduler or its running jobs. The next tick retries.
+        try:
+            atomic_json(self.state_dir / "status.json", {
+                "schema_version": 1, "updated_at": stamp(),
+                "daemon": {"state": state, "pid": os.getpid()},
+                "profiles": [self.rows[name] for name in sorted(self.rows)],
+            })
+        except OSError as error:
+            if not self.publish_failed:
+                self.logger.error("cannot publish status: %s", error)
+            self.publish_failed = True
+        else:
+            if self.publish_failed:
+                self.logger.info("status published again")
+            self.publish_failed = False
 
     def start(self, profile):
         row = self.rows[profile.name]
@@ -254,7 +295,12 @@ class Daemon:
         # Persist intent before spawning so a daemon crash cannot leave an old OK
         # result standing in for an interrupted cleanup.
         self.publish()
-        logger = make_logger(self.state_dir / "logs" / f"profile-{profile.name}.jsonl")
+        try:
+            logger = make_logger(self.state_dir / "logs" / f"profile-{profile.name}.jsonl")
+        except OSError as error:
+            self.logger.error("profile=%s runs without a log: %s", profile.name, error)
+            logger = logging.Logger(profile.name)
+            logger.addHandler(logging.NullHandler())
         logger.info("started")
         try:
             process = subprocess.Popen(profile.command, cwd=profile.cwd,
@@ -281,14 +327,16 @@ class Daemon:
     def reap(self):
         now = time.monotonic()
         for name, job in list(self.jobs.items()):
-            if job.stopping_at is None and (self.stopping or now >= job.deadline):
-                job.failure = "Interrupted by daemon shutdown" if self.stopping else "Cleanup timed out"
-                job.stopping_at = now
-                self.send(job, signal.SIGTERM)
-            if job.stopping_at is not None and now - job.stopping_at >= 2:
-                self.send(job, signal.SIGKILL)
+            # A job that already exited is judged by its own exit status, even when
+            # the deadline passed between two polls.
             code = job.process.poll()
             if code is None:
+                if job.stopping_at is None and (self.stopping or now >= job.deadline):
+                    job.failure = "Interrupted by daemon shutdown" if self.stopping else "Cleanup timed out"
+                    job.stopping_at = now
+                    self.send(job, signal.SIGTERM)
+                elif job.stopping_at is not None and now - job.stopping_at >= 2:
+                    self.send(job, signal.SIGKILL)
                 continue
             # Scripts are foreground jobs: never leave background descendants behind.
             self.send(job, signal.SIGKILL)
@@ -343,6 +391,8 @@ class Daemon:
                 row.update(state="pending", message="Waiting for next run")
             finished = epoch(row["last_finished_at"])
             due = finished + profile.every if finished is not None else time.time()
+            if finished is not None and low_space(profile):
+                due = min(due, finished + LOW_SPACE_RETRY)
             row["next_run_at"] = stamp(due)
             if (not self.stopping and (name in self.requested or time.time() >= due)
                     and len(self.jobs) < MAX_PARALLEL):
