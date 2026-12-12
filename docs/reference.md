@@ -21,7 +21,10 @@ GC_KEEP_DAYS = "14"
 The filename is the profile name. Use letters, digits, dots, underscores, or
 dashes; begin with a letter or digit. `command`, `cwd`, and `every` are required.
 `enabled` defaults to true, `timeout` to 15 minutes, and `env` to an empty table.
-`description` is optional. Unknown fields are rejected to catch spelling errors.
+`description` is optional. `min_free` is optional and takes bytes or one binary unit
+(`512M`, `80G`, `1T`): while the filesystem of `cwd` has less free space, the profile
+runs again one hour after its last finish instead of waiting for `every`. It never
+runs more often than `every` allows when `every` is shorter. Unknown fields are rejected to catch spelling errors.
 `command` is an argument array, executed without an implicit shell. The executable
 and working directory must be absolute paths; `~/` is supported. Arguments are
 literal: to use a Python script, specify `["/usr/bin/python3", "/path/to/script.py"]`.
@@ -46,6 +49,10 @@ An invalid profile is shown as failed without preventing other valid profiles
 from running. Missing executables/directories produce an execution failure.
 
 ## Logging and status
+
+A full disk does not stop the scheduler: when status or a log cannot be written, jobs
+still start and finish, and `status.json` is written again once space returns. Until
+then its heartbeat is stale.
 
 Private state is stored under `~/.local/state/gc-profiled/`:
 
